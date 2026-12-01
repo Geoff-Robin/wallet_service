@@ -28,10 +28,19 @@ Amounts must be JSON integers between 1 and 9,223,372,036,854,775,807 inclusive.
 | `404` | `account_not_found` | A referenced account does not exist |
 | `409` | `insufficient_funds` | The source balance is too low |
 | `409` | `balance_limit_exceeded` | The credit would exceed the maximum integer balance |
+| `409` | `idempotency_key_conflict` | The key was used with a different operation or inputs |
 | `503` | `storage_busy` | SQLite remained busy or locked after the configured timeout |
 
 Business errors also include `detail.message`. A transfer commits its debit and credit together. A refused transfer leaves both balances unchanged.
 
+## Idempotency
+
+Send a UUID in the `Idempotency-Key` header for every transfer. The header is optional for account creation and deposits. Missing transfer keys and malformed keys return `422`.
+
+Generate a fresh key for each intended write and reuse it on retries. For example, send `Idempotency-Key: 2ef163cd-df19-4b10-9859-3d089ebe73a1` with a transfer. A matching retry returns the original result, including its balance snapshot. Use the balance endpoint to read the current balance.
+
+Keys are shared across write endpoints and retained for the lifetime of the SQLite database. The service records successful writes only. For example, you can retry an insufficient-funds transfer with the same key after funding the source account.
+
 ## What I’d change
 
-I’d add persistent idempotency keys so a client can safely retry a deposit or transfer after losing the response. Currently, repeating a successful request applies the operation again.
+I’d add a transaction history so clients can reconcile deposits and transfers against their balances.

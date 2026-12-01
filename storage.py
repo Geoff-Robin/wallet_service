@@ -1,5 +1,6 @@
+import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TypedDict
@@ -22,6 +23,16 @@ accounts = Table(
         "typeof(balance_paise) = 'integer' AND balance_paise >= 0",
         name="valid_balance_paise",
     ),
+)
+
+
+idempotency_records = Table(
+    "idempotency_records",
+    metadata,
+    Column("key", Text, primary_key=True),
+    Column("request_fingerprint", Text, nullable=False),
+    Column("status_code", Integer, nullable=False),
+    Column("response_body", Text, nullable=False),
 )
 
 
@@ -74,28 +85,71 @@ class Wallet:
                 raise WalletError(503, "storage_busy", "The database is busy.") from exc
             raise
 
-    async def create_account(self) -> AccountBalance:
-        account_id = str(uuid4())
+    async def _write[Result](
+        self,
+        key: str | None,
+        operation: str,
+        inputs: tuple[str | int, ...],
+        status_code: int,
+        apply: Callable[[AsyncConnection], Awaitable[Result]],
+    ) -> Result:
         async with self._connection(write=True) as connection:
+            if key is None:
+                return await apply(connection)
+
+            fingerprint = json.dumps((operation, inputs), separators=(",", ":"))
+            record = (
+                await connection.execute(
+                    select(idempotency_records).where(idempotency_records.c.key == key)
+                )
+            ).one_or_none()
+            if record is not None:
+                if record.request_fingerprint != fingerprint:
+                    raise WalletError(
+                        409, "idempotency_key_conflict",
+                        "This idempotency key was used for a different request.",
+                    )
+                return json.loads(record.response_body)
+
+            result = await apply(connection)
+            await connection.execute(
+                idempotency_records.insert().values(
+                    key=key,
+                    request_fingerprint=fingerprint,
+                    status_code=status_code,
+                    response_body=json.dumps(result),
+                )
+            )
+            return result
+
+    async def create_account(self, key: str | None = None) -> AccountBalance:
+        async def apply(connection: AsyncConnection) -> AccountBalance:
+            account_id = str(uuid4())
             await connection.execute(accounts.insert().values(id=account_id))
-        return {"account_id": account_id, "balance_paise": 0}
+            return {"account_id": account_id, "balance_paise": 0}
+
+        return await self._write(key, "create_account", (), 201, apply)
 
     async def read_balance(self, account_id: str) -> AccountBalance:
         async with self._connection() as connection:
             balance = await self._balance(connection, account_id)
         return {"account_id": account_id, "balance_paise": balance}
 
-    async def deposit(self, account_id: str, amount: int) -> AccountBalance:
-        async with self._connection(write=True) as connection:
+    async def deposit(
+        self, account_id: str, amount: int, key: str | None = None
+    ) -> AccountBalance:
+        async def apply(connection: AsyncConnection) -> AccountBalance:
             balance = await self._balance(connection, account_id)
             new_balance = self._credit(balance, amount)
             await self._set_balance(connection, account_id, new_balance)
-        return {"account_id": account_id, "balance_paise": new_balance}
+            return {"account_id": account_id, "balance_paise": new_balance}
+
+        return await self._write(key, "deposit", (account_id, amount), 200, apply)
 
     async def transfer(
-        self, source_id: str, destination_id: str, amount: int
+        self, source_id: str, destination_id: str, amount: int, key: str
     ) -> TransferBalances:
-        async with self._connection(write=True) as connection:
+        async def apply(connection: AsyncConnection) -> TransferBalances:
             source_balance = await self._balance(connection, source_id)
             destination_balance = await self._balance(connection, destination_id)
             if source_balance < amount:
@@ -107,14 +161,17 @@ class Wallet:
             new_destination = self._credit(destination_balance, amount)
             await self._set_balance(connection, source_id, new_source)
             await self._set_balance(connection, destination_id, new_destination)
+            return {
+                "source": {"account_id": source_id, "balance_paise": new_source},
+                "destination": {
+                    "account_id": destination_id,
+                    "balance_paise": new_destination,
+                },
+            }
 
-        return {
-            "source": {"account_id": source_id, "balance_paise": new_source},
-            "destination": {
-                "account_id": destination_id,
-                "balance_paise": new_destination,
-            },
-        }
+        return await self._write(
+            key, "transfer", (source_id, destination_id, amount), 200, apply
+        )
 
     @staticmethod
     async def _balance(connection: AsyncConnection, account_id: str) -> int:
