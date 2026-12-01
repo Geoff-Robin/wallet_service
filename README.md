@@ -8,7 +8,7 @@ From the repository root, start the server with `uv run uvicorn main:app`. Open 
 
 Run the tests with `uv run pytest`.
 
-The service stores balances in `wallet.db` in the working directory. Set `WALLET_DB_PATH` to use a different SQLite file. Reopening the same file after a restart preserves account IDs and balances.
+The service stores balances in `wallet.db` in the working directory. Set `WALLET_DB_PATH` to use a different SQLite file. Reopening the same file after a restart preserves account IDs and balances. To load local settings from a `.env` file, start the app with `uv run --env-file .env uvicorn main:app`.
 
 ## API
 
